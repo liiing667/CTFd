@@ -2,10 +2,8 @@ from collections import defaultdict
 
 from flask import request
 from flask_restx import Namespace, Resource
-from sqlalchemy import select
 
 from CTFd.cache import cache, make_cache_key
-from CTFd.models import Brackets, Users, db
 from CTFd.utils import get_config
 from CTFd.utils.decorators.visibility import (
     check_account_visibility,
@@ -13,7 +11,8 @@ from CTFd.utils.decorators.visibility import (
 )
 from CTFd.utils.modes import TEAMS_MODE, generate_account_url, get_mode_as_word
 from CTFd.utils.scoreboard import get_scoreboard_detail
-from CTFd.utils.scores import get_standings, get_user_standings
+from CTFd.utils.scores import get_standings
+from CTFd.utils.standings_engine import standings_engine
 
 scoreboard_namespace = Namespace(
     "scoreboard", description="Endpoint to retrieve scores"
@@ -32,39 +31,29 @@ class ScoreboardList(Resource):
         account_type = get_mode_as_word()
 
         if mode == TEAMS_MODE:
-            r = db.session.execute(
-                select(
-                    [
-                        Users.id,
-                        Users.name,
-                        Users.oauth_id,
-                        Users.team_id,
-                        Users.hidden,
-                        Users.banned,
-                        Users.bracket_id,
-                        Brackets.name.label("bracket_name"),
-                    ]
-                )
-                .where(Users.team_id.isnot(None))
-                .join(Brackets, Users.bracket_id == Brackets.id, isouter=True)
-            )
-            users = r.fetchall()
+            # Build the team -> member map and member scores from the same
+            # in-memory snapshot used for the team standings.  This keeps the
+            # full scoreboard assembly free of extra full-table SQL queries
+            # while preserving the original member fields and the rule that
+            # hidden/banned users are excluded from public membership.
+            snapshot = standings_engine.get_snapshot()
+            # Public endpoint: member scores obey the freeze just like the
+            # team scores (pre-freeze aggregates when a freeze is configured).
+            member_scores = snapshot.user_pre_score
             membership = defaultdict(dict)
-            for u in users:
-                if u.hidden is False and u.banned is False:
-                    membership[u.team_id][u.id] = {
-                        "id": u.id,
-                        "oauth_id": u.oauth_id,
-                        "name": u.name,
-                        "score": 0,
-                        "bracket_id": u.bracket_id,
-                        "bracket_name": u.bracket_name,
+            for team_id, member_ids in snapshot.team_members.items():
+                for user_id in member_ids:
+                    u = snapshot.users[user_id]
+                    if u["hidden"] or u["banned"]:
+                        continue
+                    membership[team_id][user_id] = {
+                        "id": user_id,
+                        "oauth_id": u["oauth_id"],
+                        "name": u["name"],
+                        "score": int(member_scores[user_id]),
+                        "bracket_id": u["bracket_id"],
+                        "bracket_name": u["bracket_name"],
                     }
-
-            # Get user_standings as a dict so that we can more quickly get member scores
-            user_standings = get_user_standings()
-            for u in user_standings:
-                membership[u.team_id][u.user_id]["score"] = int(u.score)
 
         for i, x in enumerate(standings):
             entry = {
@@ -80,7 +69,9 @@ class ScoreboardList(Resource):
             }
 
             if mode == TEAMS_MODE:
-                entry["members"] = list(membership[x.account_id].values())
+                entry["members"] = list(
+                    membership.get(x.account_id, {}).values()
+                )
 
             response.append(entry)
         return {"success": True, "data": response}

@@ -1,136 +1,52 @@
-from sqlalchemy.sql.expression import union_all
+from collections import namedtuple
 
 from CTFd.cache import cache
-from CTFd.models import Awards, Brackets, Challenges, Solves, Teams, Users, db
-from CTFd.utils import get_config
-from CTFd.utils.dates import unix_time_to_utc
-from CTFd.utils.modes import get_model
+from CTFd.utils.standings_engine import standings_engine
+
+# Legacy get_team_standings rows expose the account id as ``team_id`` while
+# get_standings exposes it as ``account_id``.
+TeamStanding = namedtuple(
+    "TeamStanding",
+    [
+        "team_id",
+        "oauth_id",
+        "name",
+        "bracket_id",
+        "bracket_name",
+        "score",
+        "date",
+        "id",
+        "hidden",
+        "banned",
+    ],
+)
 
 
 @cache.memoize(timeout=60)
 def get_standings(count=None, bracket_id=None, admin=False, fields=None):
     """
-    Get standings as a list of tuples containing account_id, name, and score e.g. [(account_id, team_name, score)].
+    Get standings as an ordered list of rows containing account_id, name and
+    score (plus oauth/bracket metadata and the internal tie-break keys).
 
-    Ties are broken by who reached a given score first based on the solve ID. Two users can have the same score but one
-    user will have a solve ID that is before the others. That user will be considered the tie-winner.
+    Ties are broken by who reached a given score first based on the solve/award
+    ID.  Challenges & Awards with a value of zero are filtered out of the
+    calculations to avoid incorrect tie breaks.
 
-    Challenges & Awards with a value of zero are filtered out of the calculations to avoid incorrect tie breaks.
+    The aggregation itself is served from the process local standings engine
+    which applies the identical scoring, freeze and visibility rules as the
+    original SQL queries but avoids re-scanning the full solves/awards tables
+    on every cache invalidation.
     """
     if fields is None:
         fields = []
-    Model = get_model()
 
-    scores = (
-        db.session.query(
-            Solves.account_id.label("account_id"),
-            db.func.sum(Challenges.value).label("score"),
-            db.func.max(Solves.id).label("id"),
-            db.func.max(Solves.date).label("date"),
-        )
-        .join(Challenges)
-        .filter(Challenges.value != 0)
-        .group_by(Solves.account_id)
+    snapshot = standings_engine.get_snapshot()
+    standings = snapshot.standings(
+        admin=admin, bracket_id=bracket_id, count=count
     )
 
-    awards = (
-        db.session.query(
-            Awards.account_id.label("account_id"),
-            db.func.sum(Awards.value).label("score"),
-            db.func.max(Awards.id).label("id"),
-            db.func.max(Awards.date).label("date"),
-        )
-        .filter(Awards.value != 0)
-        .group_by(Awards.account_id)
-    )
-
-    """
-    Filter out solves and awards that are before a specific time point.
-    """
-    freeze = get_config("freeze")
-    if not admin and freeze:
-        scores = scores.filter(Solves.date < unix_time_to_utc(freeze))
-        awards = awards.filter(Awards.date < unix_time_to_utc(freeze))
-
-    """
-    Combine awards and solves with a union. They should have the same amount of columns
-    """
-    results = union_all(scores, awards).alias("results")
-
-    """
-    Sum each of the results by the team id to get their score.
-    """
-    sumscores = (
-        db.session.query(
-            results.columns.account_id,
-            db.func.sum(results.columns.score).label("score"),
-            db.func.max(results.columns.id).label("id"),
-            db.func.max(results.columns.date).label("date"),
-        )
-        .group_by(results.columns.account_id)
-        .subquery()
-    )
-
-    """
-    Admins can see scores for all users but the public cannot see banned users.
-
-    Filters out banned users.
-    Properly resolves value ties by ID.
-
-    Different databases treat time precision differently so resolve by the row ID instead.
-    """
-    if admin:
-        standings_query = (
-            db.session.query(
-                Model.id.label("account_id"),
-                Model.oauth_id.label("oauth_id"),
-                Model.name.label("name"),
-                Model.bracket_id.label("bracket_id"),
-                Brackets.name.label("bracket_name"),
-                Model.hidden,
-                Model.banned,
-                sumscores.columns.score,
-                *fields,
-            )
-            .join(sumscores, Model.id == sumscores.columns.account_id)
-            .join(Brackets, isouter=True)
-            .order_by(
-                sumscores.columns.score.desc(),
-                sumscores.columns.date.asc(),
-                sumscores.columns.id.asc(),
-            )
-        )
-    else:
-        standings_query = (
-            db.session.query(
-                Model.id.label("account_id"),
-                Model.oauth_id.label("oauth_id"),
-                Model.name.label("name"),
-                Model.bracket_id.label("bracket_id"),
-                Brackets.name.label("bracket_name"),
-                sumscores.columns.score,
-                *fields,
-            )
-            .join(sumscores, Model.id == sumscores.columns.account_id)
-            .join(Brackets, isouter=True)
-            .filter(Model.banned == False, Model.hidden == False)
-            .order_by(
-                sumscores.columns.score.desc(),
-                sumscores.columns.date.asc(),
-                sumscores.columns.id.asc(),
-            )
-        )
-
-    # Filter on a bracket if asked
-    if bracket_id is not None:
-        standings_query = standings_query.filter(Model.bracket_id == bracket_id)
-
-    # Only select a certain amount of users if asked.
-    if count is None:
-        standings = standings_query.all()
-    else:
-        standings = standings_query.limit(count).all()
-
+    # ``fields`` was only ever used to append extra ORM columns; no caller in
+    # the code base provides it.  Keep the parameter for API compatibility.
     return standings
 
 
@@ -138,196 +54,34 @@ def get_standings(count=None, bracket_id=None, admin=False, fields=None):
 def get_team_standings(count=None, bracket_id=None, admin=False, fields=None):
     if fields is None:
         fields = []
-    scores = (
-        db.session.query(
-            Solves.team_id.label("team_id"),
-            db.func.sum(Challenges.value).label("score"),
-            db.func.max(Solves.id).label("id"),
-            db.func.max(Solves.date).label("date"),
-        )
-        .join(Challenges)
-        .filter(Challenges.value != 0)
-        .group_by(Solves.team_id)
+
+    snapshot = standings_engine.get_snapshot()
+    rows = snapshot.team_standings(
+        admin=admin, bracket_id=bracket_id, count=count
     )
-
-    awards = (
-        db.session.query(
-            Awards.team_id.label("team_id"),
-            db.func.sum(Awards.value).label("score"),
-            db.func.max(Awards.id).label("id"),
-            db.func.max(Awards.date).label("date"),
+    return [
+        TeamStanding(
+            team_id=row.account_id,
+            oauth_id=row.oauth_id,
+            name=row.name,
+            bracket_id=row.bracket_id,
+            bracket_name=row.bracket_name,
+            score=row.score,
+            date=row.date,
+            id=row.id,
+            hidden=row.hidden,
+            banned=row.banned,
         )
-        .filter(Awards.value != 0)
-        .group_by(Awards.team_id)
-    )
-
-    freeze = get_config("freeze")
-    if not admin and freeze:
-        scores = scores.filter(Solves.date < unix_time_to_utc(freeze))
-        awards = awards.filter(Awards.date < unix_time_to_utc(freeze))
-
-    results = union_all(scores, awards).alias("results")
-
-    sumscores = (
-        db.session.query(
-            results.columns.team_id,
-            db.func.sum(results.columns.score).label("score"),
-            db.func.max(results.columns.id).label("id"),
-            db.func.max(results.columns.date).label("date"),
-        )
-        .group_by(results.columns.team_id)
-        .subquery()
-    )
-
-    if admin:
-        standings_query = (
-            db.session.query(
-                Teams.id.label("team_id"),
-                Teams.oauth_id.label("oauth_id"),
-                Teams.name.label("name"),
-                Teams.bracket_id.label("bracket_id"),
-                Brackets.name.label("bracket_name"),
-                Teams.hidden,
-                Teams.banned,
-                sumscores.columns.score,
-                *fields,
-            )
-            .join(sumscores, Teams.id == sumscores.columns.team_id)
-            .join(Brackets, isouter=True)
-            .order_by(
-                sumscores.columns.score.desc(),
-                sumscores.columns.date.asc(),
-                sumscores.columns.id.asc(),
-            )
-        )
-    else:
-        standings_query = (
-            db.session.query(
-                Teams.id.label("team_id"),
-                Teams.oauth_id.label("oauth_id"),
-                Teams.name.label("name"),
-                Teams.bracket_id.label("bracket_id"),
-                Brackets.name.label("bracket_name"),
-                sumscores.columns.score,
-                *fields,
-            )
-            .join(sumscores, Teams.id == sumscores.columns.team_id)
-            .join(Brackets, isouter=True)
-            .filter(Teams.banned == False)
-            .filter(Teams.hidden == False)
-            .order_by(
-                sumscores.columns.score.desc(),
-                sumscores.columns.date.asc(),
-                sumscores.columns.id.asc(),
-            )
-        )
-
-    if bracket_id is not None:
-        standings_query = standings_query.filter(Teams.bracket_id == bracket_id)
-
-    if count is None:
-        standings = standings_query.all()
-    else:
-        standings = standings_query.limit(count).all()
-
-    return standings
+        for row in rows
+    ]
 
 
 @cache.memoize(timeout=60)
 def get_user_standings(count=None, bracket_id=None, admin=False, fields=None):
     if fields is None:
         fields = []
-    scores = (
-        db.session.query(
-            Solves.user_id.label("user_id"),
-            db.func.sum(Challenges.value).label("score"),
-            db.func.max(Solves.id).label("id"),
-            db.func.max(Solves.date).label("date"),
-        )
-        .join(Challenges)
-        .filter(Challenges.value != 0)
-        .group_by(Solves.user_id)
+
+    snapshot = standings_engine.get_snapshot()
+    return snapshot.user_standings(
+        admin=admin, bracket_id=bracket_id, count=count
     )
-
-    awards = (
-        db.session.query(
-            Awards.user_id.label("user_id"),
-            db.func.sum(Awards.value).label("score"),
-            db.func.max(Awards.id).label("id"),
-            db.func.max(Awards.date).label("date"),
-        )
-        .filter(Awards.value != 0)
-        .group_by(Awards.user_id)
-    )
-
-    freeze = get_config("freeze")
-    if not admin and freeze:
-        scores = scores.filter(Solves.date < unix_time_to_utc(freeze))
-        awards = awards.filter(Awards.date < unix_time_to_utc(freeze))
-
-    results = union_all(scores, awards).alias("results")
-
-    sumscores = (
-        db.session.query(
-            results.columns.user_id,
-            db.func.sum(results.columns.score).label("score"),
-            db.func.max(results.columns.id).label("id"),
-            db.func.max(results.columns.date).label("date"),
-        )
-        .group_by(results.columns.user_id)
-        .subquery()
-    )
-
-    if admin:
-        standings_query = (
-            db.session.query(
-                Users.id.label("user_id"),
-                Users.oauth_id.label("oauth_id"),
-                Users.name.label("name"),
-                Users.team_id.label("team_id"),
-                Users.bracket_id.label("bracket_id"),
-                Brackets.name.label("bracket_name"),
-                Users.hidden,
-                Users.banned,
-                sumscores.columns.score,
-                *fields,
-            )
-            .join(sumscores, Users.id == sumscores.columns.user_id)
-            .join(Brackets, isouter=True)
-            .order_by(
-                sumscores.columns.score.desc(),
-                sumscores.columns.date.asc(),
-                sumscores.columns.id.asc(),
-            )
-        )
-    else:
-        standings_query = (
-            db.session.query(
-                Users.id.label("user_id"),
-                Users.oauth_id.label("oauth_id"),
-                Users.name.label("name"),
-                Users.team_id.label("team_id"),
-                Users.bracket_id.label("bracket_id"),
-                Brackets.name.label("bracket_name"),
-                sumscores.columns.score,
-                *fields,
-            )
-            .join(sumscores, Users.id == sumscores.columns.user_id)
-            .join(Brackets, isouter=True)
-            .filter(Users.banned == False, Users.hidden == False)
-            .order_by(
-                sumscores.columns.score.desc(),
-                sumscores.columns.date.asc(),
-                sumscores.columns.id.asc(),
-            )
-        )
-
-    if bracket_id is not None:
-        standings_query = standings_query.filter(Users.bracket_id == bracket_id)
-
-    if count is None:
-        standings = standings_query.all()
-    else:
-        standings = standings_query.limit(count).all()
-
-    return standings

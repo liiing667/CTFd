@@ -135,6 +135,7 @@ def clear_standings():
     from CTFd.api.v1.scoreboard import ScoreboardDetail, ScoreboardList
     from CTFd.constants.static import CacheKeys
     from CTFd.models import Teams, Users  # noqa: I001
+    from CTFd.utils.standings_engine import standings_engine
     from CTFd.utils.scoreboard import get_scoreboard_detail
     from CTFd.utils.scores import get_standings, get_team_standings, get_user_standings
     from CTFd.utils.user import (
@@ -145,6 +146,14 @@ def clear_standings():
         get_user_schema,
         get_user_score,
     )
+
+    # Drop the in-memory standings materialized view.  It is rebuilt lazily
+    # from the database on the next scoreboard request and therefore always
+    # reflects the just-committed results.  clear_standings() is invoked from
+    # every score-affecting path (including account/visibility changes), so a
+    # full invalidation is the safe default here; the ORM commit hooks use the
+    # narrower invalidate_scores() for solve/award-only transactions.
+    standings_engine.invalidate_all()
 
     # Clear out the bulk standings functions
     cache.delete_memoized(get_standings)

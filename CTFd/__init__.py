@@ -258,6 +258,13 @@ def create_app(config="CTFd.config.Config"):
         # Register database
         db.init_app(app)
 
+        # Invalidate the in-memory standings materialized view whenever a
+        # score-affecting table is committed through the ORM.  This is a
+        # safety net: the normal code paths already call clear_standings().
+        from CTFd.utils.standings_engine import standings_engine
+
+        standings_engine.register_session_listeners(db.session)
+
         # Register Flask-Migrate
         migrations.init_app(app, db)
 
